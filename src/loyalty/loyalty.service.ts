@@ -10,7 +10,7 @@
 //
 //  Quy đổi dùng CHUNG với App (env giống nhau, mặc định như App):
 //    LOYALTY_POINTS_RATE=20000      -> 20.000đ thanh toán = 1 điểm
-//    LOYALTY_POINT_VALUE=200        -> 1 điểm = 200đ khi dùng
+//    LOYALTY_POINT_VALUE=100        -> 1 điểm = 100đ khi dùng
 //    LOYALTY_MAX_REDEEM_PERCENT=0.5 -> dùng điểm tối đa 50% tiền hàng
 //    POINTS_EXPIRY_MONTHS=6         -> điểm hết hạn sau 6 tháng không phát sinh
 // ============================================================
@@ -74,7 +74,7 @@ export function maskPhone(e164: string): string {
 export class LoyaltyService implements OnModuleInit {
   private readonly logger = new Logger(LoyaltyService.name);
   readonly pointsRate = Number(process.env.LOYALTY_POINTS_RATE ?? 20000) || 20000;
-  readonly pointValue = Number(process.env.LOYALTY_POINT_VALUE ?? 200) || 200;
+  readonly pointValue = Number(process.env.LOYALTY_POINT_VALUE ?? 100) || 100;
   readonly maxRedeemPercent = Number(process.env.LOYALTY_MAX_REDEEM_PERCENT ?? 0.5) || 0.5;
   private readonly expiryMonths = Number(process.env.POINTS_EXPIRY_MONTHS ?? 6) || 6;
 
