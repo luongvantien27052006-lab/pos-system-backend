@@ -38,8 +38,13 @@ export class NewsController {
 
   /** GET /api/news — danh sách tin (kể cả tin ẩn) cho trang quản trị. */
   @Get()
-  list(@Query('limit') limit?: string, @Query('offset') offset?: string) {
+  list(
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+    @Query('kind') kind?: string,
+  ) {
     const qs = new URLSearchParams();
+    if (kind) qs.set('kind', kind);
     if (limit) qs.set('limit', limit);
     if (offset) qs.set('offset', offset);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
