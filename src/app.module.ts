@@ -36,6 +36,7 @@ import { ReviewsModule } from './reviews/reviews.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { RefundsModule } from './refunds/refunds.module';
 import { CategoriesModule } from './categories/categories.module';
+import { LoyaltyModule } from './loyalty/loyalty.module';
 
 @Module({
   imports: [
@@ -51,6 +52,7 @@ import { CategoriesModule } from './categories/categories.module';
     ProductsModule, // Quản lý sản phẩm + upload ảnh
     CategoriesModule, // Quản lý danh mục món (thêm/sửa/ẩn)
     OptionsModule, // Quản lý topping/tùy chọn + gán món
+    LoyaltyModule, // Tích điểm tại quầy, liên thông ví điểm App
     OrdersModule, // Phần 2.2 — tạo phiên, thêm món append-only, 3 kịch bản nghiệp vụ
     PaymentsModule, // Phần 2.4 — VietQR động + webhook SePay (idempotency)
     SyncModule, // Tích hợp: đồng bộ menu/kho + đẩy trạng thái đơn sang App

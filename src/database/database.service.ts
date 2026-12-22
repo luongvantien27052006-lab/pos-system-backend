@@ -5,7 +5,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Pool, PoolClient, QueryResultRow, types } from 'pg';
+import { Client, Pool, PoolClient, QueryResultRow, types } from 'pg';
 
 /**
  * Lớp truy cập PostgreSQL dùng chung toàn hệ thống.
@@ -18,6 +18,20 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
 
   constructor(private readonly config: ConfigService) {}
 
+  /**
+   * Gộp DB: POS và App dùng CHUNG 1 PostgreSQL, mỗi bên 1 schema
+   * (POS = "pos", App = "app") vì có bảng trùng tên (orders, products...).
+   * Đặt DB_SCHEMA=pos trên Railway. Không đặt -> chạy như cũ (schema public).
+   */
+  private searchPathOption(): { options?: string } {
+    const s = (this.config.get<string>('DB_SCHEMA') ?? '').trim();
+    if (!s) return {};
+    if (!/^[a-z_][a-z0-9_]*$/.test(s)) {
+      throw new Error(`DB_SCHEMA không hợp lệ: "${s}"`);
+    }
+    return { options: `-c search_path=${s},public` };
+  }
+
   onModuleInit(): void {
     // pg mặc định trả BIGINT (OID 20) về dạng CHUỖI để tránh mất chính xác.
     // ID trong hệ thống quán cà phê không bao giờ vượt Number.MAX_SAFE_INTEGER
@@ -28,6 +42,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     this.pool = new Pool({
       connectionString: this.config.get<string>('DATABASE_URL'),
       max: Number(this.config.get('PGPOOL_MAX') ?? 10),
+      ...this.searchPathOption(),
     });
     this.pool.on('error', (err) =>
       this.logger.error('Lỗi pool PostgreSQL', err),
@@ -37,6 +52,60 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     await this.pool?.end();
+  }
+
+  /**
+   * LISTEN 1 kênh NOTIFY bằng kết nối riêng, tự kết nối lại khi rớt.
+   * Mỗi lần có NOTIFY (và ngay sau khi kết nối lại) gọi [onNotify].
+   * Trả về hàm dừng nghe.
+   */
+  listen(channel: string, onNotify: () => void): () => Promise<void> {
+    if (!/^[a-z_][a-z0-9_]*$/.test(channel)) {
+      throw new Error(`Tên kênh NOTIFY không hợp lệ: ${channel}`);
+    }
+    let stopped = false;
+    let current: Client | undefined;
+    let retryMs = 1000;
+
+    const connect = async (): Promise<void> => {
+      if (stopped) return;
+      const client = new Client({
+        connectionString: this.config.get<string>('DATABASE_URL'),
+        keepAlive: true,
+        ...this.searchPathOption(),
+      });
+      current = client;
+      let retried = false;
+      const retry = (why: string) => {
+        if (retried || stopped) return;
+        retried = true;
+        client.removeAllListeners();
+        void client.end().catch(() => undefined);
+        this.logger.warn(
+          `Mất kết nối LISTEN ${channel} (${why}) — thử lại sau ${retryMs / 1000}s`,
+        );
+        setTimeout(() => void connect(), retryMs);
+        retryMs = Math.min(retryMs * 2, 30_000);
+      };
+      client.on('notification', () => onNotify());
+      client.on('error', (e) => retry(e.message));
+      client.on('end', () => retry('đóng kết nối'));
+      try {
+        await client.connect();
+        await client.query(`LISTEN ${channel}`);
+        retryMs = 1000;
+        this.logger.log(`Đang nghe kênh "${channel}" (đồng bộ tức thì)`);
+        onNotify(); // bắt các sự kiện phát ra lúc đang rớt kết nối
+      } catch (e) {
+        retry((e as Error).message);
+      }
+    };
+
+    void connect();
+    return async () => {
+      stopped = true;
+      await current?.end().catch(() => undefined);
+    };
   }
 
   /** Truy vấn trả về danh sách bản ghi. */

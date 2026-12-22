@@ -24,6 +24,7 @@ interface SyncRow {
   imageUrl: string | null;
   isAvailable: boolean;
   isActive: boolean;
+  categoryActive: boolean;
   displayOrder: number;
   appCategory: string | null;
   categoryName: string;
@@ -42,6 +43,16 @@ export class InventorySyncService {
       [JSON.stringify({ productId })],
     );
   }
+  /** Đẩy lại mọi món của 1 danh mục (ẩn/hiện, đổi tên, đổi thứ tự danh mục). */
+  async enqueueCategory(categoryId: number): Promise<void> {
+    await this.db.query(
+      `INSERT INTO sync_outbox (event_type, payload)
+       SELECT 'product.upsert', json_build_object('productId', id)
+         FROM products WHERE category_id = $1`,
+      [categoryId],
+    );
+  }
+
   async enqueueAvailability(productId: number): Promise<void> {
     await this.db.query(
       `INSERT INTO sync_outbox (event_type, payload) VALUES ('availability', $1)`,
@@ -50,7 +61,8 @@ export class InventorySyncService {
   }
 
   // ── Worker: đẩy các event PENDING, retry + backoff ──
-  async drainOutbox(): Promise<void> {
+  /** Trả về true nếu còn sự kiện (đủ 1 lô 20) -> worker chạy tiếp ngay. */
+  async drainOutbox(): Promise<boolean> {
     const events = await this.db.query<{
       id: number; event_id: string; event_type: string; payload: any; attempts: number;
     }>(
@@ -59,6 +71,7 @@ export class InventorySyncService {
         WHERE status = 'PENDING' AND next_retry_at <= NOW()
         ORDER BY id LIMIT 20`,
     );
+    const more = events.length === 20;
     for (const ev of events) {
       try {
         if (ev.event_type === 'product.upsert') {
@@ -89,6 +102,7 @@ export class InventorySyncService {
         this.log.warn(`Đẩy ${ev.event_type} lỗi (lần ${attempts}): ${reason}`);
       }
     }
+    return more;
   }
 
   // ── Helpers ──
@@ -115,7 +129,13 @@ export class InventorySyncService {
               p.image_url       AS "imageUrl",
               p.is_available    AS "isAvailable",
               p.is_active       AS "isActive",
-              p.display_order   AS "displayOrder",
+              c.is_active       AS "categoryActive",
+              -- Món nổi bật -> 1..5 (App hiện ở mục "Món nổi bật"); còn lại: thứ tự danh mục × 1000 + thứ tự món
+              CASE WHEN p.is_featured THEN (
+                SELECT count(*)::int FROM products p2 JOIN categories c2 ON c2.id = p2.category_id
+                 WHERE p2.is_featured AND p2.is_active
+                   AND (c2.display_order, p2.display_order, p2.id) <= (c.display_order, p.display_order, p.id))
+              ELSE c.display_order * 1000 + p.display_order END AS "displayOrder",
               c.app_category    AS "appCategory",
               c.name            AS "categoryName",
               p.app_product_id  AS "appProductId"
@@ -174,7 +194,8 @@ export class InventorySyncService {
       category: r.categoryName,
       price,
       imageUrl: this.absImage(r.imageUrl),
-      isAvailable: r.isActive && r.isAvailable,
+      // Danh mục bị ẩn trên POS -> món cũng ẩn trên App.
+      isAvailable: r.isActive && r.isAvailable && r.categoryActive,
       displayOrder: r.displayOrder ?? 0,
       options,
     });
@@ -189,7 +210,8 @@ export class InventorySyncService {
     await this.callApp('/internal/menu/availability', {
       eventId,
       posProductId: String(r.id),
-      isAvailable: r.isActive && r.isAvailable,
+      // Danh mục bị ẩn trên POS -> món cũng ẩn trên App.
+      isAvailable: r.isActive && r.isAvailable && r.categoryActive,
     });
   }
 

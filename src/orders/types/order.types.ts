@@ -1,3 +1,4 @@
+import type { SessionLoyaltyView } from '../../loyalty/loyalty.service';
 // Kiểu khớp với ENUM trong CSDL (Phần 1)
 export type OrderStatus = 'UNPAID' | 'PENDING_CASH' | 'PAID' | 'CANCELLED';
 export type PaymentMethod = 'CASH' | 'BANK_TRANSFER';
@@ -21,6 +22,16 @@ export interface OrderSessionRow {
   note: string | null;
   printed_at: Date | null; 
   completed_at: Date | null;
+  // Tích điểm (thêm bởi LoyaltyService.onModuleInit)
+  customer_phone?: string | null;
+  points_used?: number;
+  points_discount?: number;
+  promo_code?: string | null;
+  promo_label?: string | null;
+  promo_discount?: number;
+  points_earned?: number | null;
+  loyalty_balance_after?: number | null;
+  loyalty_settled_at?: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -73,6 +84,11 @@ export interface OrderSessionView {
   status: OrderStatus;
   paymentMethod: PaymentMethod | null;
   lines: OrderLineView[];
+  /** Tổng tiền hàng (chưa trừ điểm). */
+  subtotal: number;
+  /** Số tiền khách phải trả = subtotal - giảm giá bằng điểm. */
   total: number;
+  /** Khách tích điểm + điểm dùng/được cộng. */
+  loyalty: SessionLoyaltyView;
   createdAt: Date;
 }

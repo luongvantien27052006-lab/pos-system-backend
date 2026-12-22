@@ -9,7 +9,9 @@
 //
 //  Bỏ qua cho các route có cơ chế xác thực RIÊNG:
 //   - /internal/*        (x-internal-secret — App gọi sang)
-//   - /payments/webhook  (chữ ký SePay)
+//   - /payments/webhook, /payments/sepay/webhook  (chữ ký SePay)
+//   - /print/*           (PRINT_AGENT_SECRET — agent in tại quán)
+//   - /health            (kiểm tra sống/chết cho Docker)
 //
 //  Fail-open khi CHƯA đặt POS_PROXY_SECRET (không làm gãy POS lúc chưa bật),
 //  kèm cảnh báo nhắc cấu hình.
@@ -39,7 +41,16 @@ export class PosSecretGuard implements CanActivate {
     const path = req.path || req.originalUrl || req.url || '';
 
     // Route có auth riêng -> bỏ qua guard này.
-    if (path.includes('/internal/') || path.includes('/payments/webhook')) {
+    // /print/*: agent in tại quán có khoá riêng (PRINT_AGENT_SECRET).
+    // /payments/sepay/webhook: route webhook thật của POS (chữ ký SePay).
+    // /health: để Docker/giám sát kiểm tra sống/chết.
+    if (
+      path.includes('/internal/') ||
+      path.includes('/payments/webhook') ||
+      path.includes('/payments/sepay/webhook') ||
+      path.includes('/print/') ||
+      path.endsWith('/health')
+    ) {
       return true;
     }
 

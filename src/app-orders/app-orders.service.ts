@@ -35,6 +35,9 @@ interface AppOrderRow {
   customer_address: string | null;
   items: AppOrderItem[];
   total_amount: number;
+  subtotal: number | null;
+  discount_amount: number | null;
+  shipping_fee: number | null;
   prep_status: PrepStatus;
   note: string | null;
   received_at: Date;
@@ -56,7 +59,10 @@ export class AppOrdersService {
   private async ensureSchema(): Promise<void> {
     if (this._schemaReady) return;
     await this.db.query(
-      `ALTER TABLE app_orders ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ`,
+      `ALTER TABLE app_orders ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ,
+         ADD COLUMN IF NOT EXISTS subtotal INT,
+         ADD COLUMN IF NOT EXISTS discount_amount INT,
+         ADD COLUMN IF NOT EXISTS shipping_fee INT`,
     );
     this._schemaReady = true;
   }
@@ -84,10 +90,11 @@ export class AppOrdersService {
       `INSERT INTO app_orders
          (app_order_id, order_code, fulfillment, payment_method, payment_status,
           customer_name, customer_phone, customer_address, items, total_amount,
-          prep_status, note, received_at, paid_at, scheduled_for)
+          prep_status, note, received_at, paid_at, scheduled_for,
+          subtotal, discount_amount, shipping_fee)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,
                COALESCE($13::timestamptz, NOW()),
-               $14::timestamptz, $15::timestamptz)
+               $14::timestamptz, $15::timestamptz, $16, $17, $18)
        ON CONFLICT (app_order_id) DO NOTHING
        RETURNING id`,
       [
@@ -106,6 +113,9 @@ export class AppOrdersService {
         dto.createdAt ?? null,
         paidAt,
         dto.scheduledFor ?? null,
+        dto.subtotal ?? null,
+        dto.discountAmount ?? null,
+        dto.shippingFee ?? null,
       ],
     );
 
@@ -413,6 +423,8 @@ export class AppOrdersService {
             totalCups,
             options,
             note: item.note ?? '',
+            price: item.unitPrice,
+            at: new Date(view.receivedAt),
           });
           currentCup++;
         }
@@ -475,6 +487,9 @@ export class AppOrdersService {
       customerAddress: r.customer_address,
       items: r.items ?? [],
       totalAmount: Number(r.total_amount),
+      subtotal: r.subtotal != null ? Number(r.subtotal) : null,
+      discountAmount: r.discount_amount != null ? Number(r.discount_amount) : null,
+      shippingFee: r.shipping_fee != null ? Number(r.shipping_fee) : null,
       prepStatus: r.prep_status,
       note: r.note,
       receivedAt: r.received_at,

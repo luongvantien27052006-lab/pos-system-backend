@@ -98,6 +98,22 @@ export class EscPosBuilder {
     return this;
   }
 
+  /**
+   * In mã QR bằng lệnh có sẵn của máy in (GS ( k — model 2). Hầu hết máy K80
+   * (Xprinter, Epson, Rongta…) đều hỗ trợ. `size` = cỡ ô vuông 1..16 chấm.
+   * Nội dung QR luôn là ASCII (chuỗi VietQR) nên ghi thẳng latin1.
+   */
+  qr(data: string, size = 6): this {
+    const bytes = Buffer.from(data, 'latin1');
+    const len = bytes.length + 3;
+    this.cmd(0x1d, 0x28, 0x6b, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00); // model 2
+    this.cmd(0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x43, Math.max(1, Math.min(16, size))); // cỡ ô
+    this.cmd(0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x45, 0x31); // sửa lỗi mức M
+    this.cmd(0x1d, 0x28, 0x6b, len & 0xff, (len >> 8) & 0xff, 0x31, 0x50, 0x30); // nạp dữ liệu
+    this.chunks.push(bytes);
+    return this.cmd(0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x51, 0x30); // in
+  }
+
   build(): Buffer {
     return Buffer.concat(this.chunks);
   }

@@ -15,13 +15,21 @@ import {
   row,
   VietnameseMode,
 } from './escpos.builder';
+import {
+  BillLine,
+  BillModel,
+  BillPayment,
+  BillQr,
+  renderCustomerBill,
+  renderStamp,
+} from './bill-layout';
 import { sendToPrinter } from './printer.transport';
 import { PrintQueueService } from './print-queue.service';
 
 // Thông tin cửa hàng in ở đầu bill (dưới logo). Tách dòng cho vừa giấy K80.
 const SHOP_ADDRESS_LINES = [
-  'Số 098, đường Thủy Nguyên, KĐT Ecopark,',
-  'Xuân Quan, Phụng Công, Hưng Yên',
+  '06 Grand Marina, Thủy Nguyên, KĐT Ecopark,',
+  'Văn Giang, Hưng Yên',
 ];
 const SHOP_HOTLINE = '0398853776';
 const SHOP_SLOGAN_LINES = [
@@ -43,6 +51,8 @@ export interface ProductStampPayload {
   totalCups: number; // mẫu số Y — tổng số ly toàn đơn
   options: unknown[]; // topping / mức đường - đá của ly
   note: string;
+  price?: number; // giá 1 ly (đã gồm topping) — in trên tem
+  at?: Date; // thời điểm đặt — in trên tem
 }
 
 /**
@@ -95,6 +105,7 @@ export class PrintingService {
   private readonly codepage: number;
   private readonly shopName: string;
   private readonly dispatchMode: PrintMode;
+  private readonly stampWidth: number;
 
   constructor(
     config: ConfigService,
@@ -108,6 +119,8 @@ export class PrintingService {
     this.shopName = config.get<string>('VIETQR_ACCOUNT_NAME') ?? 'QUAN CA PHE';
     this.dispatchMode =
       (config.get<string>('PRINTER_MODE') as PrintMode) ?? 'queue';
+    // Khổ tem: 32 ký tự (~50mm). Máy in tem khổ khác thì đặt STAMP_LINE_WIDTH.
+    this.stampWidth = Number(config.get('STAMP_LINE_WIDTH') ?? 32) || 32;
   }
 
   /**
@@ -115,14 +128,81 @@ export class PrintingService {
    * lỗi máy in KHÔNG ném ra ngoài để không chặn luồng thanh toán.
    */
   async printDualBill(order: OrderSessionView): Promise<void> {
+    const pay: BillPayment =
+      order.paymentMethod === 'BANK_TRANSFER' ? { kind: 'TRANSFER_PAID' } : { kind: 'CASH' };
     const data = Buffer.concat([
-      this.renderLien(order, 'CUSTOMER'),
+      this.renderSessionBill(order, pay),
       this.renderLien(order, 'KITCHEN'),
     ]);
 
     await this.dispatch('bill', data, `đơn ${order.orderCode}`);
     // In tem dán ly cho ĐƠN QUẦY (chạy nền, không ảnh hưởng bill).
     void this.printSessionStamps(order);
+  }
+
+  /**
+   * Đơn TẠI QUẦY chọn CHUYỂN KHOẢN: in bill tạm tính có MÃ QR để khách quét.
+   * Chưa in phiếu pha chế / tem — chờ webhook xác nhận tiền về.
+   */
+  async printTransferQrBill(order: OrderSessionView, qr: BillQr): Promise<void> {
+    const data = this.renderSessionBill(order, { kind: 'TRANSFER_QR', qr });
+    await this.dispatch('bill', data, `bill QR đơn ${order.orderCode}`);
+  }
+
+  /**
+   * Webhook đã xác nhận tiền về cho đơn đã in bill QR: chỉ in phiếu pha chế
+   * + tem dán ly (khách đã cầm bill rồi, không in lại bill khách).
+   */
+  async printKitchenAndStamps(order: OrderSessionView): Promise<void> {
+    await this.dispatch('bill', this.renderLien(order, 'KITCHEN'), `phiếu pha chế đơn ${order.orderCode}`);
+    void this.printSessionStamps(order);
+  }
+
+  /** Bill khách theo khung chung cho đơn POS (tại quầy / QR bàn). */
+  private renderSessionBill(order: OrderSessionView, payment: BillPayment): Buffer {
+    const lines: BillLine[] = order.lines.map((l) => ({
+      name: l.name,
+      qty: l.quantity,
+      unitPrice: l.unitPrice,
+      amount: l.unitPrice * l.quantity,
+      subs: l.toppings.map((t) => ({
+        name: t.name,
+        qty: t.quantity,
+        unitPrice: t.unitPrice,
+        amount: t.lineTotal,
+      })),
+      note: l.note,
+    }));
+    const subtotal = order.subtotal ?? order.lines.reduce((s, l) => s + l.lineTotal, 0);
+    const lo = order.loyalty;
+    const model: BillModel = {
+      billNo: String(order.id).padStart(6, '0'),
+      code: order.orderCode,
+      channel: order.channel === 'TABLE_QR' ? 'QR tại bàn' : 'Tại quầy',
+      place: order.tableNumber != null ? `Bàn: ${order.tableNumber}` : 'Bàn: Mang đi',
+      orderedAt: new Date(order.createdAt),
+      outAt: new Date(),
+      lines,
+      subtotal,
+      discount: lo?.pointsDiscount ?? 0,
+      promo: lo?.promoDiscount ? { label: lo.promoLabel ?? 'Khuyến mại', amount: lo.promoDiscount } : null,
+      discountLabel: lo?.pointsUsed ? `Dùng ${lo.pointsUsed} điểm:` : undefined,
+      shipping: 0,
+      total: order.total,
+      payment,
+      loyalty: lo?.customerPhoneMasked
+        ? {
+            phone: lo.customerPhoneMasked,
+            registered: lo.customerRegistered,
+            used: lo.pointsUsed,
+            earned: lo.pointsEarned,
+            balance: lo.pointsBalance,
+          }
+        : null,
+    };
+    const b = new EscPosBuilder(this.mode, this.codepage).init();
+    renderCustomerBill(b, model);
+    return b.build();
   }
 
   /**
@@ -148,6 +228,8 @@ export class PrintingService {
             totalCups,
             options: line.toppings,
             note: line.note ?? '',
+            price: line.quantity > 0 ? Math.round(line.lineTotal / line.quantity) : line.unitPrice,
+            at: new Date(order.createdAt),
           });
           currentCup++;
         }
@@ -251,7 +333,7 @@ export class PrintingService {
   // ─────────────────────────────────────────────────────────────────────────
   async printAppOrder(order: AppOrderView): Promise<void> {
     const data = Buffer.concat([
-      this.renderAppLien(order, 'PACKING'),
+      this.renderAppBill(order),
       this.renderAppLien(order, 'KITCHEN'),
     ]);
     await this.dispatch('bill', data, `đơn online ${order.orderCode}`);
@@ -270,42 +352,59 @@ export class PrintingService {
     );
   }
 
-  /** Dựng nội dung ESC/POS cho 1 con tem ly. */
+  /** Dựng nội dung ESC/POS cho 1 con tem ly: tên quán · món · topping · giá · ngày giờ. */
   private renderProductStamp(p: ProductStampPayload): Buffer {
     const b = new EscPosBuilder(this.mode, this.codepage).init();
-    const typeLabel = p.fulfillment === 'DELIVERY' ? 'GIAO HÀNG' : 'KHÁCH LẤY';
+    renderStamp(b, {
+      itemName: p.itemName,
+      toppings: stampOptionLines(p.options),
+      note: p.note,
+      price: p.price ?? 0,
+      at: p.at ?? new Date(),
+      width: this.stampWidth,
+    });
+    return b.build();
+  }
 
-    // Số thứ tự ly TO + đậm để pha chế nhìn là biết ngay.
-    b.align('center').bold(true).size(2, 2);
-    b.line(`Ly ${p.currentCup}/${p.totalCups}`);
-    b.size(1, 1).bold(false);
-    b.line(`${p.orderCode}  -  ${typeLabel}`);
-    b.line(divider());
-
-    // Tên món (cỡ chữ cao).
-    b.align('left').bold(true).size(1, 2);
-    b.line(p.itemName);
-    b.size(1, 1).bold(false);
-
-    // Tùy chọn topping / mức đường - đá.
-    for (const opt of stampOptionLines(p.options)) {
-      b.line(`+ ${opt}`);
-    }
-
-    // Ghi chú riêng của ly.
-    if (p.note && p.note.trim()) {
-      b.line(`(Ghi chú: ${p.note.trim()})`);
-    }
-
-    b.line(divider());
-
-    // Thông tin khách để gom đồ cuối luồng.
-    b.line(`KH: ${p.customerName}`);
-    if (p.customerPhone && p.customerPhone.trim()) {
-      b.line(`DT: ${p.customerPhone}`);
-    }
-
-    b.cut();
+  /** Bill khách theo khung chung cho đơn App. */
+  private renderAppBill(order: AppOrderView): Buffer {
+    const lines: BillLine[] = order.items.map((it) => {
+      const opts = (it as { options?: unknown[] }).options ?? [];
+      return {
+        name: it.name,
+        qty: it.quantity,
+        unitPrice: it.unitPrice,
+        amount: it.unitPrice * it.quantity,
+        // Topping App đã gộp vào đơn giá -> chỉ in tên.
+        subs: stampOptionLines(opts).map((n) => ({ name: n, qty: null, unitPrice: null, amount: null })),
+        note: it.note ?? null,
+      };
+    });
+    const itemsTotal = lines.reduce((s, l) => s + l.amount, 0);
+    const subtotal = order.subtotal ?? itemsTotal;
+    const model: BillModel = {
+      billNo: String(order.id).padStart(6, '0'),
+      code: order.orderCode,
+      channel: order.fulfillment === 'DELIVERY' ? 'App - Giao hàng' : 'App - Khách lấy',
+      place: null,
+      customer: {
+        name: order.customerName,
+        phone: order.customerPhone,
+        address: order.fulfillment === 'DELIVERY' ? order.customerAddress : null,
+      },
+      orderedAt: new Date(order.receivedAt),
+      outAt: new Date(),
+      scheduledFor: order.scheduledFor ? new Date(order.scheduledFor) : null,
+      lines,
+      subtotal,
+      discount: order.discountAmount ?? Math.max(0, subtotal + (order.shippingFee ?? 0) - order.totalAmount),
+      shipping: order.shippingFee ?? 0,
+      total: order.totalAmount,
+      payment: order.paymentMethod === 'COD' ? { kind: 'COD' } : { kind: 'APP_PAID' },
+      note: order.note,
+    };
+    const b = new EscPosBuilder(this.mode, this.codepage).init();
+    renderCustomerBill(b, model);
     return b.build();
   }
 

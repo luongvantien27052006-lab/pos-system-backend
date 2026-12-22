@@ -12,6 +12,8 @@ import {
 import { PoolClient } from 'pg';
 import { DatabaseService } from '../database/database.service';
 import { DashboardService } from '../dashboard/dashboard.service';
+import { LoyaltyService } from '../loyalty/loyalty.service';
+import { BillQr } from '../printing/bill-layout';
 import { PrintingService } from '../printing/printing.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { AddItemsDto } from './dto/add-items.dto';
@@ -32,6 +34,7 @@ export class OrdersService {
     private readonly printing: PrintingService,
     private readonly realtime: RealtimeGateway,
     private readonly dashboard: DashboardService,
+    private readonly loyalty: LoyaltyService,
   ) {}
 
   // =========================================================================
@@ -227,6 +230,7 @@ export class OrdersService {
       }
     });
 
+    await this.loyalty.reclamp(sessionId); // giữ số điểm dùng trong giới hạn mới
     this.realtime.emitOrderUpdated(sessionId, session.table_number);
     return this.buildSessionView(sessionId);
   }
@@ -259,6 +263,7 @@ export class OrdersService {
       return row.session_id;
     });
 
+    await this.loyalty.reclamp(sessionId);
     const session = await this.getSessionRow(sessionId);
     this.realtime.emitOrderUpdated(sessionId, session?.table_number ?? null);
     return this.buildSessionView(sessionId);
@@ -383,8 +388,7 @@ export class OrdersService {
     if (!changed) return false;
 
     if (priorStatus === 'UNPAID') {
-      const view = await this.buildSessionView(sessionId);
-      await this.printing.printDualBill(view);
+      await this.printBillIfNeeded(sessionId);
     }
 
     this.realtime.emitOrderPaid({
@@ -422,12 +426,19 @@ export class OrdersService {
       [sessionId],
     );
 
+    // Doanh thu = tiền khách thực trả (đã trừ phần giảm bằng điểm).
+    const paid = Math.max(
+      0,
+      Number(sum.rows[0].total) - Number(s.points_discount ?? 0) - Number(s.promo_discount ?? 0),
+    );
     await client.query(
       `UPDATE order_sessions
           SET status = 'PAID', payment_method = $2, total_amount = $3, completed_at = NOW()
         WHERE id = $1`,
-      [sessionId, method, sum.rows[0].total],
+      [sessionId, method, paid],
     );
+    // Trừ điểm đã dùng + cộng điểm mua (ví App hoặc ví tại quầy). Không ném lỗi.
+    await this.loyalty.settleInTx(client, sessionId);
 
     if (s.table_id) {
       await client.query(`UPDATE tables SET status = 'EMPTY' WHERE id = $1`, [
@@ -454,11 +465,54 @@ export class OrdersService {
   async printBillIfNeeded(sessionId: number): Promise<void> {
     const session = await this.getSessionRow(sessionId);
     if (!session || session.printed_at) return;
+    await this.ensureQrCols();
+    const qr = await this.db.queryOne<{ qr_bill_printed_at: Date | null }>(
+      `SELECT qr_bill_printed_at FROM order_sessions WHERE id = $1`,
+      [sessionId],
+    );
     const view = await this.buildSessionView(sessionId);
-    await this.printing.printDualBill(view);
+    if (qr?.qr_bill_printed_at) {
+      // Đơn quầy CK: khách đã cầm bill QR -> giờ mới in phiếu pha chế + tem.
+      await this.printing.printKitchenAndStamps(view);
+    } else {
+      await this.printing.printDualBill(view);
+    }
     await this.db.query(
       `UPDATE order_sessions SET printed_at = NOW() WHERE id = $1 AND printed_at IS NULL`,
       [sessionId],
+    );
+  }
+
+  private _qrColsReady = false;
+  private async ensureQrCols(): Promise<void> {
+    if (this._qrColsReady) return;
+    await this.db.query(
+      `ALTER TABLE order_sessions
+         ADD COLUMN IF NOT EXISTS qr_bill_printed_at TIMESTAMPTZ,
+         ADD COLUMN IF NOT EXISTS qr_bill_amount NUMERIC`,
+    );
+    this._qrColsReady = true;
+  }
+
+  /**
+   * Đơn TẠI QUẦY chọn chuyển khoản: in bill tạm tính có mã QR để khách quét.
+   * Mỗi số tiền chỉ in 1 lần (mở lại màn QR không in trùng; thêm món -> in lại).
+   * Đơn QR tại bàn giữ nguyên luồng cũ (khách quét QR trên điện thoại).
+   */
+  async printTransferQrBill(sessionId: number, qr: BillQr): Promise<void> {
+    const session = await this.getSessionRow(sessionId);
+    if (!session || session.channel !== 'COUNTER_POS' || session.status === 'PAID') return;
+    await this.ensureQrCols();
+    const prev = await this.db.queryOne<{ qr_bill_printed_at: Date | null; qr_bill_amount: string | null }>(
+      `SELECT qr_bill_printed_at, qr_bill_amount FROM order_sessions WHERE id = $1`,
+      [sessionId],
+    );
+    const view = await this.buildSessionView(sessionId);
+    if (prev?.qr_bill_printed_at && Number(prev.qr_bill_amount) === view.total) return;
+    await this.printing.printTransferQrBill(view, qr);
+    await this.db.query(
+      `UPDATE order_sessions SET qr_bill_printed_at = NOW(), qr_bill_amount = $2 WHERE id = $1`,
+      [sessionId, view.total],
     );
   }
 
@@ -477,8 +531,9 @@ export class OrdersService {
       `SELECT s.id AS "sessionId",
               s.order_code AS "orderCode",
               t.table_number AS "tableNumber",
-              COALESCE((SELECT SUM(line_total) FROM order_items i
-                         WHERE i.session_id = s.id AND i.status = 'ACTIVE'), 0) AS amount
+              GREATEST(0, COALESCE((SELECT SUM(line_total) FROM order_items i
+                         WHERE i.session_id = s.id AND i.status = 'ACTIVE'), 0)
+                         - s.points_discount - s.promo_discount) AS amount
          FROM order_sessions s
          LEFT JOIN tables t ON t.id = s.table_id
         WHERE s.status = 'PENDING_CASH' AND s.channel = 'TABLE_QR'
@@ -509,8 +564,9 @@ export class OrdersService {
   /** Tổng tiền các món ACTIVE (giỏ hiện tại — tính từ append-only ledger). */
   private async calcActiveTotal(sessionId: number): Promise<number> {
     const row = await this.db.queryOne<{ total: string }>(
-      `SELECT COALESCE(SUM(line_total), 0) AS total
-         FROM order_items WHERE session_id = $1 AND status = 'ACTIVE'`,
+      `SELECT GREATEST(0, COALESCE((SELECT SUM(line_total) FROM order_items
+                                     WHERE session_id = $1 AND status = 'ACTIVE'), 0)
+                         - COALESCE((SELECT points_discount + promo_discount FROM order_sessions WHERE id = $1), 0)) AS total`,
       [sessionId],
     );
     return Number(row?.total ?? 0);
@@ -564,7 +620,9 @@ export class OrdersService {
     }
 
     const lines = [...lineMap.values()];
-    const total = lines.reduce((acc, l) => acc + l.lineTotal, 0);
+    const subtotal = lines.reduce((acc, l) => acc + l.lineTotal, 0);
+    const loyalty = await this.loyalty.sessionView(session);
+    const total = Math.max(0, subtotal - loyalty.pointsDiscount - loyalty.promoDiscount);
 
     return {
       id: session.id,
@@ -575,7 +633,9 @@ export class OrdersService {
       status: session.status,
       paymentMethod: session.payment_method,
       lines,
+      subtotal,
       total,
+      loyalty,
       createdAt: session.created_at,
     };
   }

@@ -33,6 +33,21 @@ export class PaymentsService {
    * (thu ngân bấm "Hiện mã QR chuyển khoản" ngay trên thanh cảnh báo ghim).
    * Dùng lại prepareBankTransfer của OrdersService để kiểm tra trạng thái + số tiền.
    */
+  /** Tên ngân hàng in trên bill: VIETQR_BANK_NAME hoặc tra theo BIN. */
+  private bankName(): string {
+    const fromEnv = process.env.VIETQR_BANK_NAME;
+    if (fromEnv) return fromEnv;
+    const map: Record<string, string> = {
+      '970416': 'ACB', '970436': 'Vietcombank', '970422': 'MB Bank', '970407': 'Techcombank',
+      '970415': 'VietinBank', '970418': 'BIDV', '970432': 'VPBank', '970423': 'TPBank',
+      '970405': 'Agribank', '970403': 'Sacombank', '970437': 'HDBank', '970441': 'VIB',
+      '970443': 'SHB', '970431': 'Eximbank', '970448': 'OCB', '970426': 'MSB',
+      '970454': 'Viet Capital Bank', '970429': 'SCB', '970440': 'SeABank', '970449': 'LPBank',
+      '970406': 'DongA Bank', '970409': 'Bac A Bank', '970428': 'Nam A Bank', '970412': 'PVcomBank',
+    };
+    return map[String(this.bankBin)] ?? `Ngân hàng (BIN ${this.bankBin})`;
+  }
+
   async createQr(sessionId: number) {
     const { orderCode, amount } = await this.orders.prepareBankTransfer(sessionId);
     const input = {
@@ -41,13 +56,24 @@ export class PaymentsService {
       amount,
       content: orderCode,
     };
+    const qrPayload = buildVietQrPayload(input);
+    // Đơn tại quầy: in bill có mã QR cho khách quét (chạy nền, lỗi máy in không chặn màn QR).
+    void this.orders
+      .printTransferQrBill(sessionId, {
+        payload: qrPayload,
+        bankName: this.bankName(),
+        accountNo: this.accountNo,
+        accountName: this.accountName,
+        content: orderCode,
+      })
+      .catch((e) => this.logger.warn(`In bill QR lỗi: ${e instanceof Error ? e.message : String(e)}`));
     return {
       orderCode,
       amount,
       bankBin: this.bankBin,
       accountNo: this.accountNo,
       accountName: this.accountName,
-      qrPayload: buildVietQrPayload(input), // chuỗi EMVCo để render QR
+      qrPayload, // chuỗi EMVCo để render QR
       qrImageUrl: buildVietQrImageUrl(input, this.accountName), // link ảnh tiện dụng
     };
   }
@@ -102,9 +128,11 @@ export class PaymentsService {
           return { paid: false, sessionId: null, note: 'Tiền về nhưng không khớp mã đơn' };
         }
 
+        // Số phải trả = tiền hàng - phần giảm bằng điểm tích luỹ.
         const sum = await client.query<{ total: string }>(
-          `SELECT COALESCE(SUM(line_total), 0) AS total
-             FROM order_items WHERE session_id = $1 AND status = 'ACTIVE'`,
+          `SELECT GREATEST(0, COALESCE((SELECT SUM(line_total) FROM order_items
+                                         WHERE session_id = $1 AND status = 'ACTIVE'), 0)
+                             - COALESCE((SELECT points_discount + promo_discount FROM order_sessions WHERE id = $1), 0)) AS total`,
           [sessionId],
         );
         if (dto.transferAmount < Number(sum.rows[0].total)) {

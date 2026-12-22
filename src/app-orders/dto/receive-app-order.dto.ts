@@ -66,6 +66,11 @@ export class ReceiveAppOrderDto {
 
   @Type(() => Number) @IsInt() @Min(0) totalAmount!: number;
 
+  /** Để in bill: tổng tiền hàng, giảm giá (voucher + điểm), phí ship. */
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) subtotal?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) discountAmount?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) shippingFee?: number;
+
   @IsOptional() @IsString() note?: string;
 
   /** ISO time giờ hẹn nhận (bỏ trống = giao ngay). */

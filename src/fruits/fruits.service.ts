@@ -12,7 +12,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service';
 import { InventorySyncService } from '../sync/inventory-sync.service';
 
-const FRUIT_CATEGORY = 'Trái cây chấm muối';
+const FRUIT_CATEGORY = 'Trái cây gọt sẵn';
 
 // map giua id frontend <-> ten option size trong POS
 const NAME_BY_FID: Record<string, string> = {
@@ -55,7 +55,7 @@ export class FruitsService {
     );
     if (!row) {
       throw new BadRequestException(
-        'Chưa có danh mục "Trái cây chấm muối" — hãy chạy migration 05_fruit_sizes.sql.',
+        'Chưa có danh mục "Trái cây gọt sẵn" — hãy chạy migration 06_fruit_sizes.sql.',
       );
     }
     return row.id;

@@ -1,8 +1,9 @@
 // POS BACKEND  src/categories/categories.service.ts  (FILE MỚI)
 // Quản lý danh mục món (thêm/sửa/đổi thứ tự/ẩn). Bảng: categories.
 
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service';
+import { InventorySyncService } from '../sync/inventory-sync.service';
 
 export interface CatRow {
   id: number;
@@ -13,8 +14,27 @@ export interface CatRow {
 }
 
 @Injectable()
-export class CategoriesService {
-  constructor(private readonly db: DatabaseService) {}
+export class CategoriesService implements OnModuleInit {
+  private readonly log = new Logger('Categories');
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly sync: InventorySyncService,
+  ) {}
+
+  /**
+   * Khởi động: đẩy lại món của các danh mục đang ẨN để App ẩn theo
+   * (sửa dữ liệu cũ — trước đây ẩn danh mục không báo sang App).
+   */
+  async onModuleInit(): Promise<void> {
+    try {
+      const rows = await this.db.query<{ id: number }>(
+        `SELECT id FROM categories WHERE is_active = FALSE`,
+      );
+      for (const r of rows) await this.sync.enqueueCategory(r.id);
+    } catch (e) {
+      this.log.warn('Không đồng bộ được danh mục ẩn: ' + (e as Error).message);
+    }
+  }
 
   /** Danh sách danh mục (kể cả ẩn) + số món đang bán, cho trang quản trị. */
   async list(): Promise<CatRow[]> {
@@ -101,6 +121,8 @@ export class CategoriesService {
        RETURNING id, name, display_order AS "displayOrder", is_active AS "isActive"`,
       params,
     );
+    // Ẩn/hiện, đổi tên, đổi thứ tự danh mục -> đẩy lại các món sang App ngay.
+    await this.sync.enqueueCategory(id);
     return row!;
   }
 
@@ -130,6 +152,7 @@ export class CategoriesService {
       `UPDATE categories SET is_active = FALSE WHERE id = $1`,
       [id],
     );
+    await this.sync.enqueueCategory(id);
     return { ok: true, id };
   }
 }
