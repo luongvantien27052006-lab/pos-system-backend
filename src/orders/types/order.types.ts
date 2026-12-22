@@ -29,6 +29,7 @@ export interface OrderSessionRow {
   promo_code?: string | null;
   promo_label?: string | null;
   promo_discount?: number;
+  voucher_id?: string | null;
   points_earned?: number | null;
   loyalty_balance_after?: number | null;
   loyalty_settled_at?: Date | null;

@@ -24,6 +24,7 @@ import {
 } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../database/database.service';
+import { PosVouchersService, VoucherLine, VoucherOption } from './pos-vouchers.service';
 import { computePromo, PromoItem, PromoResult } from './promo';
 
 export interface LoyaltyAccount {
@@ -44,9 +45,13 @@ export interface SessionLoyaltyView {
   pointsDiscount: number;
   pointsEarned: number | null; // có sau khi thanh toán
   pointsBalance: number | null; // số dư sau khi thanh toán
-  /** Khuyến mại (Mua 1 tặng 1 / Cốc thứ 2 9K) — chỉ khách có App. */
+  /**
+   * Ưu đãi của đơn — chỉ khách có App, mỗi đơn 1 loại: khuyến mại (Mua 1 tặng 1 /
+   * Cốc thứ 2 9K) HOẶC voucher trong ví (khi đó voucherId có giá trị).
+   */
   promoLabel: string | null;
   promoDiscount: number;
+  voucherId: string | null;
 }
 
 /** Chuẩn hoá SĐT VN về dạng +84xxxxxxxxx. Trả null nếu không hợp lệ. */
@@ -78,7 +83,10 @@ export class LoyaltyService implements OnModuleInit {
   readonly maxRedeemPercent = Number(process.env.LOYALTY_MAX_REDEEM_PERCENT ?? 0.5) || 0.5;
   private readonly expiryMonths = Number(process.env.POINTS_EXPIRY_MONTHS ?? 6) || 6;
 
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly vouchers: PosVouchersService,
+  ) {}
 
   async onModuleInit(): Promise<void> {
     await this.db.query(`
@@ -208,9 +216,14 @@ export class LoyaltyService implements OnModuleInit {
   // ───────────────────── Khuyến mại trà trái cây ─────────────────────
 
   /** Món của phiên (giá MÓN không gồm topping + danh mục) để tính khuyến mại. */
-  private async promoItems(sessionId: number): Promise<PromoItem[]> {
-    const rows = await this.db.query<{ unit_price: string; quantity: number; category: string }>(
-      `SELECT oi.unit_price, oi.quantity, c.name AS category
+  private async promoItems(sessionId: number): Promise<(PromoItem & VoucherLine)[]> {
+    const rows = await this.db.query<{
+      unit_price: string;
+      quantity: number;
+      category: string;
+      app_category: string | null;
+    }>(
+      `SELECT oi.unit_price, oi.quantity, c.name AS category, c.app_category
          FROM order_items oi
          JOIN products p ON p.id = oi.product_id
          JOIN categories c ON c.id = p.category_id
@@ -219,31 +232,105 @@ export class LoyaltyService implements OnModuleInit {
     );
     return rows.map((r) => ({
       category: r.category,
+      categories: [r.category, r.app_category].filter((x): x is string => !!x),
       basePrice: Number(r.unit_price),
       quantity: Number(r.quantity),
     }));
   }
 
   /**
-   * Tính lại khuyến mại của phiên: chỉ áp dụng khi SĐT khách là thành viên App.
-   * Trả về số tiền giảm KM (đã ghi vào order_sessions).
+   * Tính lại ưu đãi của phiên (chỉ khi SĐT khách là thành viên App): voucher thu
+   * ngân đã chọn, nếu không có / không còn dùng được thì khuyến mại đang chạy.
+   * Hai loại KHÔNG cộng dồn. Trả về số tiền giảm (đã ghi vào order_sessions).
    */
-  async refreshPromo(sessionId: number, registered?: boolean): Promise<number> {
-    const s = await this.db.queryOne<{ customer_phone: string | null; status: string }>(
-      `SELECT customer_phone, status FROM order_sessions WHERE id = $1`,
-      [sessionId],
-    );
+  async refreshPromo(sessionId: number, account?: LoyaltyAccount): Promise<number> {
+    const s = await this.db.queryOne<{
+      customer_phone: string | null;
+      status: string;
+      voucher_id: string | null;
+    }>(`SELECT customer_phone, status, voucher_id FROM order_sessions WHERE id = $1`, [sessionId]);
     if (!s || s.status === 'PAID') return 0;
-    let promo: PromoResult | null = null;
+    let deal: { code: string; label: string; discount: number } | null = null;
+    let voucherId: string | null = null;
     if (s.customer_phone) {
-      const isMember = registered ?? (await this.lookup(s.customer_phone)).registered;
-      if (isMember) promo = computePromo(await this.promoItems(sessionId), await this.subtotal(sessionId));
+      const acc = account ?? (await this.lookup(s.customer_phone));
+      if (acc.registered && acc.userId) {
+        const lines = await this.promoItems(sessionId);
+        const sub = await this.subtotal(sessionId);
+        if (s.voucher_id) {
+          const v = await this.vouchers.byId(acc.userId, s.voucher_id, lines, sub);
+          if (v && !v.reason) {
+            voucherId = v.id;
+            deal = { code: `VOUCHER:${v.code}`, label: `Voucher ${v.code}`, discount: v.discount };
+          }
+        }
+        deal ??= computePromo(lines, sub);
+      }
     }
     await this.db.query(
-      `UPDATE order_sessions SET promo_code = $2, promo_label = $3, promo_discount = $4 WHERE id = $1`,
-      [sessionId, promo?.code ?? null, promo?.label ?? null, promo?.discount ?? 0],
+      `UPDATE order_sessions
+          SET promo_code = $2, promo_label = $3, promo_discount = $4, voucher_id = $5
+        WHERE id = $1`,
+      [sessionId, deal?.code ?? null, deal?.label ?? null, deal?.discount ?? 0, voucherId],
     );
-    return promo?.discount ?? 0;
+    return deal?.discount ?? 0;
+  }
+
+  /** Món trong giỏ POS (chưa tạo đơn) -> dữ liệu tính khuyến mại / voucher. */
+  private async cartLines(
+    items: Array<{ productId: number; quantity: number }>,
+    cartSubtotal?: number,
+  ): Promise<{ lines: (PromoItem & VoucherLine)[]; subtotal: number }> {
+    const ids = items.map((i) => Number(i.productId)).filter((n) => Number.isFinite(n));
+    if (!ids.length) return { lines: [], subtotal: 0 };
+    const rows = await this.db.query<{
+      id: number;
+      price: string;
+      category: string;
+      app_category: string | null;
+    }>(
+      `SELECT p.id, p.price, c.name AS category, c.app_category
+         FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ANY($1::int[])`,
+      [ids],
+    );
+    const map = new Map(rows.map((r) => [Number(r.id), r]));
+    const lines: (PromoItem & VoucherLine)[] = [];
+    for (const it of items) {
+      const r = map.get(Number(it.productId));
+      if (!r) continue;
+      lines.push({
+        category: r.category,
+        categories: [r.category, r.app_category].filter((x): x is string => !!x),
+        basePrice: Number(r.price),
+        quantity: Number(it.quantity),
+      });
+    }
+    // Chỉ để XEM TRƯỚC (tiền hàng gồm topping do POS gửi); khi tạo đơn thật
+    // server tính lại từ món trong đơn.
+    const subtotal = Math.max(
+      lines.reduce((a, b) => a + b.basePrice * b.quantity, 0),
+      Number(cartSubtotal) || 0,
+    );
+    return { lines, subtotal };
+  }
+
+  /** Voucher của khách cho giỏ hiện tại (+ mã khách đọc, nếu có). */
+  async voucherOptions(
+    rawPhone: string,
+    items: Array<{ productId: number; quantity: number }>,
+    cartSubtotal: number,
+    code?: string,
+  ): Promise<{ vouchers: VoucherOption[]; byCode: VoucherOption | null }> {
+    const acc = await this.lookup(rawPhone);
+    if (!acc.registered || !acc.userId) return { vouchers: [], byCode: null };
+    const { lines, subtotal } = await this.cartLines(items, cartSubtotal);
+    let byCode: VoucherOption | null = null;
+    if (code?.trim()) {
+      byCode = await this.vouchers.byCode(acc.userId, code, lines, subtotal);
+      if (!byCode) throw new BadRequestException('Mã không tồn tại');
+    }
+    return { vouchers: await this.vouchers.wallet(acc.userId, lines, subtotal), byCode };
   }
 
   /** POS xem trước KM cho giỏ hàng chưa tạo đơn: [{productId, quantity}]. */
@@ -251,36 +338,20 @@ export class LoyaltyService implements OnModuleInit {
     items: Array<{ productId: number; quantity: number }>,
     cartSubtotal?: number,
   ): Promise<PromoResult | null> {
-    const ids = items.map((i) => Number(i.productId)).filter((n) => Number.isFinite(n));
-    if (!ids.length) return null;
-    const rows = await this.db.query<{ id: number; price: string; category: string }>(
-      `SELECT p.id, p.price, c.name AS category
-         FROM products p JOIN categories c ON c.id = p.category_id
-        WHERE p.id = ANY($1::int[])`,
-      [ids],
-    );
-    const map = new Map(rows.map((r) => [Number(r.id), r]));
-    const promoItems: PromoItem[] = [];
-    let subtotal = 0;
-    for (const it of items) {
-      const r = map.get(Number(it.productId));
-      if (!r) continue;
-      promoItems.push({ category: r.category, basePrice: Number(r.price), quantity: Number(it.quantity) });
-    }
-    // Chỉ để XEM TRƯỚC (tiền hàng gồm topping do POS gửi); khi tạo đơn thật
-    // server tính lại từ món trong đơn.
-    subtotal = Math.max(
-      promoItems.reduce((a, b) => a + b.basePrice * b.quantity, 0),
-      Number(cartSubtotal) || 0,
-    );
-    return computePromo(promoItems, subtotal);
+    const { lines, subtotal } = await this.cartLines(items, cartSubtotal);
+    return lines.length ? computePromo(lines, subtotal) : null;
   }
 
   /**
    * Thu ngân nhập SĐT (+ số điểm muốn dùng) cho đơn chưa thanh toán.
    * phone rỗng -> bỏ khách khỏi đơn. Điểm CHỈ bị trừ khi đơn thanh toán xong.
    */
-  async setSessionCustomer(sessionId: number, rawPhone: string | null, usePoints: number): Promise<void> {
+  async setSessionCustomer(
+    sessionId: number,
+    rawPhone: string | null,
+    usePoints: number,
+    voucherId: string | null = null,
+  ): Promise<void> {
     const s = await this.db.queryOne<{ status: string }>(
       `SELECT status FROM order_sessions WHERE id = $1`,
       [sessionId],
@@ -292,7 +363,7 @@ export class LoyaltyService implements OnModuleInit {
       await this.db.query(
         `UPDATE order_sessions
             SET customer_phone = NULL, points_used = 0, points_discount = 0,
-                promo_code = NULL, promo_label = NULL, promo_discount = 0
+                promo_code = NULL, promo_label = NULL, promo_discount = 0, voucher_id = NULL
           WHERE id = $1`,
         [sessionId],
       );
@@ -302,11 +373,22 @@ export class LoyaltyService implements OnModuleInit {
     const use = Math.max(0, Math.floor(Number(usePoints) || 0));
     if (use > acc.balance) throw new BadRequestException(`Khách chỉ có ${acc.balance} điểm`);
     await this.db.query(
-      `UPDATE order_sessions SET customer_phone = $2, points_used = 0, points_discount = 0 WHERE id = $1`,
-      [sessionId, acc.phone],
+      `UPDATE order_sessions
+          SET customer_phone = $2, points_used = 0, points_discount = 0, voucher_id = $3
+        WHERE id = $1`,
+      [sessionId, acc.phone, voucherId],
     );
-    // KM trước, điểm tính trên phần còn lại.
-    const promo = await this.refreshPromo(sessionId, acc.registered);
+    // Ưu đãi (KM/voucher) trước, điểm tính trên phần còn lại.
+    const promo = await this.refreshPromo(sessionId, acc);
+    if (voucherId) {
+      const kept = await this.db.queryOne<{ voucher_id: string | null }>(
+        `SELECT voucher_id FROM order_sessions WHERE id = $1`,
+        [sessionId],
+      );
+      if (!kept?.voucher_id) {
+        throw new BadRequestException('Voucher không còn dùng được cho đơn này, hãy chọn lại');
+      }
+    }
     const sub = (await this.subtotal(sessionId)) - promo;
     const max = this.maxRedeemPoints(sub);
     if (use > max) throw new BadRequestException(`Đơn này dùng tối đa ${max} điểm`);
@@ -343,6 +425,7 @@ export class LoyaltyService implements OnModuleInit {
     loyalty_balance_after?: number | null;
     promo_label?: string | null;
     promo_discount?: number | null;
+    voucher_id?: string | null;
   }): Promise<SessionLoyaltyView> {
     const phone = row.customer_phone ?? null;
     let registered = false;
@@ -367,6 +450,7 @@ export class LoyaltyService implements OnModuleInit {
       pointsBalance: row.loyalty_balance_after ?? null,
       promoLabel: row.promo_label ?? null,
       promoDiscount: Number(row.promo_discount ?? 0),
+      voucherId: row.voucher_id ?? null,
     };
   }
 
@@ -379,12 +463,17 @@ export class LoyaltyService implements OnModuleInit {
    */
   async settleInTx(client: PoolClient, sessionId: number): Promise<void> {
     const r = await client.query(
-      `SELECT order_code, customer_phone, points_used, total_amount, loyalty_settled_at
+      `SELECT order_code, customer_phone, points_used, total_amount, loyalty_settled_at, voucher_id
          FROM order_sessions WHERE id = $1`,
       [sessionId],
     );
     const s = r.rows[0];
     if (!s || !s.customer_phone || s.loyalty_settled_at) return;
+
+    if (s.voucher_id) {
+      const owner = await this.lookup(s.customer_phone, client);
+      if (owner.userId) await this.vouchers.consumeInTx(client, sessionId, owner.userId);
+    }
 
     await client.query('SAVEPOINT loyalty_settle');
     try {

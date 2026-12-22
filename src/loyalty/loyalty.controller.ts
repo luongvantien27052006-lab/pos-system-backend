@@ -27,4 +27,26 @@ export class LoyaltyController {
       ),
     };
   }
+
+  /**
+   * POST /loyalty/voucher-options { phone, items, subtotal, code? }
+   * -> voucher trong ví khách cho giỏ hiện tại (kèm mức giảm / lý do không dùng được).
+   */
+  @Post('voucher-options')
+  voucherOptions(
+    @Body()
+    body: {
+      phone?: string;
+      items?: Array<{ productId: number; quantity: number }>;
+      subtotal?: number;
+      code?: string;
+    },
+  ) {
+    return this.loyalty.voucherOptions(
+      String(body?.phone ?? ''),
+      Array.isArray(body?.items) ? body.items : [],
+      Number(body?.subtotal) || 0,
+      body?.code ? String(body.code).slice(0, 50) : undefined,
+    );
+  }
 }

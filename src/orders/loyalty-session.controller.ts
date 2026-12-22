@@ -14,13 +14,13 @@ export class LoyaltySessionController {
     private readonly orders: OrdersService,
   ) {}
 
-  /** POST /loyalty/sessions/:sessionId  { phone, usePoints } */
+  /** POST /loyalty/sessions/:sessionId  { phone, usePoints, voucherId? } */
   @Post('sessions/:sessionId')
   async setCustomer(
     @Param('sessionId', ParseIntPipe) sessionId: number,
     @Body() dto: SetCustomerDto,
   ) {
-    await this.loyalty.setSessionCustomer(sessionId, dto.phone ?? null, dto.usePoints ?? 0);
+    await this.loyalty.setSessionCustomer(sessionId, dto.phone ?? null, dto.usePoints ?? 0, dto.voucherId ?? null);
     return this.orders.buildSessionView(sessionId);
   }
 }
