@@ -91,3 +91,51 @@ export function computePromo(
   if (discount <= 0) return null;
   return { code: c.code, label: c.label, discount: Math.round(discount), cups: pairs };
 }
+
+/** Số ly đủ điều kiện (đúng danh mục, giá món đạt mức tối thiểu). */
+function eligibleCups(items: PromoItem[]): number {
+  const cat = fold(PROMO_CATEGORY);
+  return items.reduce(
+    (n, it) =>
+      it.category && fold(it.category) === cat && (Number(it.basePrice) || 0) >= PROMO_MIN_PRICE
+        ? n + Math.max(0, Math.floor(it.quantity))
+        : n,
+    0,
+  );
+}
+
+/** Thông tin chương trình đang chạy (để hiện chú thích trên app). null = không có. */
+export function promoInfo(now: Date = new Date()) {
+  const c = activeCampaign(now);
+  if (!c) return null;
+  // Ngày cuối theo giờ VN (end là mốc KHÔNG gồm).
+  const last = new Date(c.end - 1 + 7 * 3600_000).toISOString();
+  const until = `${last.slice(8, 10)}/${last.slice(5, 7)}`;
+  return {
+    code: c.code,
+    label: c.label,
+    rule:
+      c.secondPrice == null
+        ? `Chọn 2 ly trà trái cây từ 30.000đ, ly rẻ hơn miễn phí. Đến hết ${until}.`
+        : `Chọn 2 ly trà trái cây từ 30.000đ, ly rẻ hơn chỉ 9.000đ. Đến hết ${until}.`,
+    category: PROMO_CATEGORY,
+    minPrice: PROMO_MIN_PRICE,
+    endsAt: new Date(c.end).toISOString(),
+  };
+}
+
+/**
+ * Nhắc khách còn thiếu gì để được (thêm) ưu đãi. null = không có chương trình,
+ * hoặc các ly đã ghép đủ cặp.
+ */
+export function promoHint(items: PromoItem[], now: Date = new Date()): string | null {
+  const c = activeCampaign(now);
+  if (!c) return null;
+  const cups = eligibleCups(items);
+  if (cups > 0 && cups % 2 === 0) return null;
+  const gift = c.secondPrice == null ? 'ly rẻ hơn miễn phí' : 'ly rẻ hơn chỉ 9.000đ';
+  if (cups === 0) return `Chọn 2 ly trà trái cây (từ 30.000đ/ly): ${gift}.`;
+  return cups === 1
+    ? `Giỏ mới có 1 ly nên chưa được giảm. Thêm 1 ly trà trái cây (từ 30.000đ) nữa: ${gift}.`
+    : `Thêm 1 ly trà trái cây (từ 30.000đ) nữa để được thêm 1 ${gift}.`;
+}

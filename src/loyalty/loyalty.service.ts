@@ -25,7 +25,7 @@ import {
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../database/database.service';
 import { PosVouchersService, VoucherLine, VoucherOption } from './pos-vouchers.service';
-import { computePromo, PromoItem, PromoResult } from './promo';
+import { computePromo, promoHint, PromoItem, PromoResult } from './promo';
 
 export interface LoyaltyAccount {
   phone: string; // +84xxxxxxxxx
@@ -337,9 +337,10 @@ export class LoyaltyService implements OnModuleInit {
   async previewPromo(
     items: Array<{ productId: number; quantity: number }>,
     cartSubtotal?: number,
-  ): Promise<PromoResult | null> {
+  ): Promise<{ promo: PromoResult | null; hint: string | null }> {
     const { lines, subtotal } = await this.cartLines(items, cartSubtotal);
-    return lines.length ? computePromo(lines, subtotal) : null;
+    if (!lines.length) return { promo: null, hint: null };
+    return { promo: computePromo(lines, subtotal), hint: promoHint(lines) };
   }
 
   /**

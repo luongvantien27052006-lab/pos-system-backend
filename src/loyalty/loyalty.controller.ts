@@ -20,12 +20,10 @@ export class LoyaltyController {
   async promoPreview(
     @Body() body: { items?: Array<{ productId: number; quantity: number }>; subtotal?: number },
   ) {
-    return {
-      promo: await this.loyalty.previewPromo(
-        Array.isArray(body?.items) ? body.items : [],
-        Number(body?.subtotal) || 0,
-      ),
-    };
+    return this.loyalty.previewPromo(
+      Array.isArray(body?.items) ? body.items : [],
+      Number(body?.subtotal) || 0,
+    );
   }
 
   /**
