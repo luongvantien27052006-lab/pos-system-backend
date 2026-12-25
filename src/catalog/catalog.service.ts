@@ -10,6 +10,7 @@ interface ProductRow {
   category_id: number;
   name: string;
   short_name: string | null;
+  size_label: string | null;
   price: string;
   image_url: string | null;
   is_available: boolean;
@@ -32,7 +33,7 @@ export class CatalogService {
       `SELECT id, name FROM categories WHERE is_active = TRUE ORDER BY display_order, name`,
     );
     const products = await this.db.query<ProductRow>(
-      `SELECT id, category_id, name, short_name, price, image_url, is_available
+      `SELECT id, category_id, name, short_name, size_label, price, image_url, is_available
          FROM products
         WHERE is_active = TRUE AND is_available = TRUE
         ORDER BY display_order, name`,
@@ -69,6 +70,7 @@ export class CatalogService {
         id: p.id,
         name: p.name,
         shortName: p.short_name,
+        sizeLabel: p.size_label,
         price: Number(p.price),
         imageUrl: p.image_url,
         isAvailable: p.is_available,

@@ -20,6 +20,7 @@ interface SyncRow {
   id: number;
   name: string;
   description: string | null;
+  sizeLabel: string | null;
   price: string;
   imageUrl: string | null;
   isAvailable: boolean;
@@ -125,7 +126,7 @@ export class InventorySyncService {
 
   private loadRow(productId: number): Promise<SyncRow | null> {
     return this.db.queryOne<SyncRow>(
-      `SELECT p.id, p.name, p.description, p.price,
+      `SELECT p.id, p.name, p.description, p.size_label AS "sizeLabel", p.price,
               p.image_url       AS "imageUrl",
               p.is_available    AS "isAvailable",
               p.is_active       AS "isActive",
@@ -191,6 +192,7 @@ export class InventorySyncService {
       posProductId: String(r.id),
       name: r.name,
       description: r.description || undefined,
+      sizeLabel: r.sizeLabel || null,
       category: r.categoryName,
       price,
       imageUrl: this.absImage(r.imageUrl),

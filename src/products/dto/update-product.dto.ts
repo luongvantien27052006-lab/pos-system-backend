@@ -27,4 +27,10 @@ export class UpdateProductDto {
   @Type(() => Number)
   @IsInt()
   category_id?: number;
+
+  /** Dung tích / khẩu phần, vd '700ml'. Gửi chuỗi rỗng để bỏ. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  size_label?: string;
 }

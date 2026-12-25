@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsInt, IsNotEmpty, IsNumber, IsString, MaxLength, Min } from 'class-validator';
+import { IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 
 /**
  * Dữ liệu multipart/form-data (mọi field về dạng chuỗi).
@@ -19,4 +19,10 @@ export class CreateProductDto {
   @Type(() => Number)
   @IsInt()
   category_id!: number;
+
+  /** Dung tích / khẩu phần, vd '700ml'. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  size_label?: string;
 }

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, OnModuleInit } from '@nestjs/common';
 import { unlink } from 'fs/promises';
 import { join } from 'path';
 import { DatabaseService } from '../database/database.service';
@@ -11,6 +11,7 @@ interface ProductRow {
   id: number;
   name: string;
   shortName: string | null;
+  sizeLabel: string | null; // '700ml' — null nếu không ghi dung tích
   price: string; // pg trả NUMERIC dạng chuỗi
   imageUrl: string | null;
   isAvailable: boolean;
@@ -24,11 +25,15 @@ function mapProduct(r: ProductRow) {
 }
 
 @Injectable()
-export class ProductsService {
+export class ProductsService implements OnModuleInit {
   constructor(
     private readonly db: DatabaseService,
     private readonly sync: InventorySyncService, // ĐỒNG BỘ sang App F&B
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    await this.db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS size_label VARCHAR(30)`);
+  }
 
   /** Tạo món mới; image_url là đường dẫn file đã lưu (vd: /uploads/xxx.png). */
   async create(dto: CreateProductDto, imageUrl: string) {
@@ -39,12 +44,12 @@ export class ProductsService {
     if (!cat) throw new BadRequestException('Danh mục không tồn tại');
 
     const row = await this.db.queryOne<ProductRow>(
-      `INSERT INTO products (category_id, name, price, image_url)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO products (category_id, name, price, image_url, size_label)
+       VALUES ($1, $2, $3, $4, $5)
        RETURNING id, category_id AS "categoryId", name, short_name AS "shortName",
-                 price, image_url AS "imageUrl",
+                 size_label AS "sizeLabel", price, image_url AS "imageUrl",
                  is_available AS "isAvailable", is_active AS "isActive"`,
-      [dto.category_id, dto.name, dto.price, imageUrl],
+      [dto.category_id, dto.name, dto.price, imageUrl, dto.size_label?.trim() || null],
     );
     const product = mapProduct(row!);
     await this.sync.enqueueProductUpsert(product.id); // -> đẩy món sang App
@@ -54,7 +59,7 @@ export class ProductsService {
   /** Danh sách toàn bộ món (cả ngừng bán) cho trang quản trị. */
   async list() {
     const rows = await this.db.query<ProductRow>(
-      `SELECT p.id, p.name, p.short_name AS "shortName", p.price,
+      `SELECT p.id, p.name, p.short_name AS "shortName", p.size_label AS "sizeLabel", p.price,
               p.image_url AS "imageUrl",
               p.is_available AS "isAvailable", p.is_active AS "isActive",
               p.category_id AS "categoryId", c.name AS "categoryName"
@@ -99,6 +104,10 @@ export class ProductsService {
       sets.push(`category_id = $${i++}`);
       params.push(dto.category_id);
     }
+    if (dto.size_label !== undefined) {
+      sets.push(`size_label = $${i++}`);
+      params.push(dto.size_label.trim() || null); // để trống = bỏ dung tích
+    }
     if (newImageUrl) {
       sets.push(`image_url = $${i++}`);
       params.push(newImageUrl);
@@ -112,7 +121,7 @@ export class ProductsService {
     const row = await this.db.queryOne<ProductRow>(
       `UPDATE products SET ${sets.join(', ')} WHERE id = $${i}
        RETURNING id, category_id AS "categoryId", name, short_name AS "shortName",
-                 price, image_url AS "imageUrl",
+                 size_label AS "sizeLabel", price, image_url AS "imageUrl",
                  is_available AS "isAvailable", is_active AS "isActive"`,
       params,
     );
